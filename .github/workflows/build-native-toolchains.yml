@@ -1,0 +1,495 @@
+name: Build Android arm64-v8a Native Toolchains
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Target cross-compiler architecture(s) to build
+        type: choice
+        default: all
+        options:
+          - all
+          - both
+          - esp32
+          - arm-none-eabi
+          - avr
+          - riscv32-esp-elf
+          - xtensa-esp32-elf
+          - xtensa-esp32s2-elf
+          - xtensa-esp32s3-elf
+      publish_release:
+        description: Attach built archives directly to GitHub Release (uses 0 MB artifact quota)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: r29
+  ANDROID_API: "26"
+  BINUTILS_VERSION: "2.47"
+  GCC_VERSION: "14.4.0"
+  ARM_GNU_REL: "14.2.rel1"
+  ESP_TOOLCHAIN_REL: "esp-14.2.0_20241119"
+  ESP_TOOLCHAIN_VER: "14.2.0_20241119"
+
+jobs:
+  prepare-release:
+    name: Ensure GitHub Release Exists
+    if: inputs.publish_release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create release tag if missing (avoids matrix races)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="toolchain-arm64-${NDK_VERSION}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --target "${{ github.sha }}" \
+              --title "ProtoDeck Android arm64-v8a Toolchains (${NDK_VERSION})" \
+              --notes "Cross-compiled Bionic arm64-v8a split-mode binaries (cc1, cc1plus, as, ar, ld, objcopy, size) and target runtime sysroots (AVR, ARM, ESP32 RISC-V & Xtensa)."
+          fi
+
+  build-toolchain:
+    name: Build ${{ matrix.target }} (aarch64-linux-android)
+    needs: [prepare-release]
+    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        target: >-
+          ${{ fromJSON(
+            inputs.target == 'all' && '["arm-none-eabi","avr","riscv32-esp-elf","xtensa-esp32-elf","xtensa-esp32s2-elf","xtensa-esp32s3-elf"]' ||
+            inputs.target == 'both' && '["arm-none-eabi","avr"]' ||
+            inputs.target == 'esp32' && '["riscv32-esp-elf","xtensa-esp32-elf","xtensa-esp32s2-elf","xtensa-esp32s3-elf"]' ||
+            format('["{0}"]', inputs.target)
+          ) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex gawk texinfo \
+            libgmp-dev libmpfr-dev libmpc-dev \
+            m4 gettext patch python3 curl unzip xz-utils bzip2 file \
+            gcc-arm-none-eabi gcc-avr avr-libc
+
+      - name: Resolve GNU configure target triplet
+        run: |
+          TARGET="${{ matrix.target }}"
+          case "$TARGET" in
+            riscv32-esp-elf)
+              GNU_TARGET="riscv32-unknown-elf"
+              ;;
+            *)
+              GNU_TARGET="$TARGET"
+              ;;
+          esac
+          echo "GNU_TARGET=$GNU_TARGET" >> "$GITHUB_ENV"
+
+      - name: Cache NDK and upstream source tarballs
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/toolchain-downloads
+          key: protodeck-src-${{ env.NDK_VERSION }}-bu${{ env.BINUTILS_VERSION }}-gcc${{ env.GCC_VERSION }}-esp${{ env.ESP_TOOLCHAIN_VER }}-${{ matrix.target }}
+
+      - name: Download and extract Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          DL_DIR="${{ runner.temp }}/toolchain-downloads"
+          NDK_ZIP="$DL_DIR/android-ndk-${NDK_VERSION}-linux.zip"
+          NDK_ROOT="${{ runner.temp }}/android-ndk-${NDK_VERSION}"
+          mkdir -p "$DL_DIR"
+
+          if [ ! -s "$NDK_ZIP" ]; then
+            curl -fL --retry 3 -o "$NDK_ZIP" \
+              "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          fi
+
+          if [ ! -d "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            unzip -q "$NDK_ZIP" -d "${{ runner.temp }}"
+          fi
+
+          NDK_BIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang"
+          echo "NDK_BIN=$NDK_BIN" >> "$GITHUB_ENV"
+
+      - name: Download GNU Binutils, GCC, and optional Xtensa overlays
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          DL_DIR="${{ runner.temp }}/toolchain-downloads"
+          mkdir -p "$DL_DIR"
+
+          if [ ! -s "$DL_DIR/binutils-${BINUTILS_VERSION}.tar.xz" ]; then
+            curl -fL --retry 3 -o "$DL_DIR/binutils-${BINUTILS_VERSION}.tar.xz" \
+              "https://ftp.gnu.org/gnu/binutils/binutils-${BINUTILS_VERSION}.tar.xz"
+          fi
+
+          if [ ! -s "$DL_DIR/gcc-${GCC_VERSION}.tar.xz" ]; then
+            curl -fL --retry 3 -o "$DL_DIR/gcc-${GCC_VERSION}.tar.xz" \
+              "https://ftp.gnu.org/gnu/gcc/gcc-${GCC_VERSION}/gcc-${GCC_VERSION}.tar.xz"
+          fi
+
+          if [[ "$TARGET" == xtensa-esp32* ]]; then
+            OVERLAY_TAR="$DL_DIR/xtensa-overlays-master.tar.gz"
+            if [ ! -s "$OVERLAY_TAR" ]; then
+              curl -fL --retry 3 -o "$OVERLAY_TAR" \
+                "https://github.com/espressif/xtensa-overlays/archive/refs/heads/master.tar.gz"
+            fi
+          fi
+
+      - name: Extract sources, apply Xtensa overlay if needed, and fetch GCC prerequisites
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          DL_DIR="${{ runner.temp }}/toolchain-downloads"
+          SRC_DIR="${{ runner.temp }}/src"
+          rm -rf "$SRC_DIR"
+          mkdir -p "$SRC_DIR"
+
+          tar -xf "$DL_DIR/binutils-${BINUTILS_VERSION}.tar.xz" -C "$SRC_DIR"
+          tar -xf "$DL_DIR/gcc-${GCC_VERSION}.tar.xz" -C "$SRC_DIR"
+
+          if [[ "$TARGET" == xtensa-esp32* ]]; then
+            OVERLAY_STAGE="${{ runner.temp }}/xtensa-overlays"
+            rm -rf "$OVERLAY_STAGE"
+            mkdir -p "$OVERLAY_STAGE"
+            tar -xzf "$DL_DIR/xtensa-overlays-master.tar.gz" -C "$OVERLAY_STAGE" --strip-components=1
+
+            case "$TARGET" in
+              xtensa-esp32-elf)   CHIP_OVERLAY="xtensa_esp32" ;;
+              xtensa-esp32s2-elf) CHIP_OVERLAY="xtensa_esp32s2" ;;
+              xtensa-esp32s3-elf) CHIP_OVERLAY="xtensa_esp32s3" ;;
+              *) echo "Unsupported Xtensa target: $TARGET" >&2; exit 1 ;;
+            esac
+
+            test -d "$OVERLAY_STAGE/$CHIP_OVERLAY/binutils"
+            test -d "$OVERLAY_STAGE/$CHIP_OVERLAY/gcc"
+            cp -r "$OVERLAY_STAGE/$CHIP_OVERLAY/binutils/." "$SRC_DIR/binutils-${BINUTILS_VERSION}/"
+            cp -r "$OVERLAY_STAGE/$CHIP_OVERLAY/gcc/."      "$SRC_DIR/gcc-${GCC_VERSION}/"
+            echo "Applied Espressif Xtensa overlay: $CHIP_OVERLAY"
+          fi
+
+          cd "$SRC_DIR/gcc-${GCC_VERSION}"
+          ./contrib/download_prerequisites
+
+      - name: Cross-compile GNU Binutils (as, ld, ar, objcopy, size)
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          SRC_DIR="${{ runner.temp }}/src"
+          BUILD_DIR="${{ runner.temp }}/build-binutils-${TARGET}"
+          STAGE_PREFIX="${{ runner.temp }}/stage-${TARGET}"
+          BUILD_TRIPLET="$(gcc -dumpmachine)"
+
+          rm -rf "$BUILD_DIR" "$STAGE_PREFIX"
+          mkdir -p "$BUILD_DIR" "$STAGE_PREFIX"
+          cd "$BUILD_DIR"
+
+          export CC="$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang"
+          export CXX="$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang++"
+          export AR="$NDK_BIN/llvm-ar"
+          export RANLIB="$NDK_BIN/llvm-ranlib"
+          export NM="$NDK_BIN/llvm-nm"
+          export STRIP="$NDK_BIN/llvm-strip"
+          export CC_FOR_BUILD="gcc"
+          export CXX_FOR_BUILD="g++"
+          export CFLAGS_FOR_BUILD="-O2"
+          export CXXFLAGS_FOR_BUILD="-O2"
+          export LDFLAGS_FOR_BUILD=""
+          export CFLAGS="-O2 -fPIE -fPIC -Wno-unused-command-line-argument"
+          export CXXFLAGS="-O2 -fPIE -fPIC -Wno-unused-command-line-argument"
+          export LDFLAGS="-pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+
+          "$SRC_DIR/binutils-${BINUTILS_VERSION}/configure" \
+            --build="$BUILD_TRIPLET" \
+            --host=aarch64-linux-android \
+            --target="$GNU_TARGET" \
+            --prefix="$STAGE_PREFIX" \
+            --disable-nls \
+            --disable-werror \
+            --disable-shared \
+            --enable-static \
+            --disable-plugin \
+            --disable-lto \
+            --disable-gprofng \
+            --disable-gdb \
+            --disable-sim \
+            --disable-gold \
+            --with-sysroot=/nonexistent
+
+          make -j"$(nproc)" all-binutils all-gas all-ld
+          make install-binutils install-gas install-ld
+
+      - name: Cross-compile GNU GCC (cc1, cc1plus)
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          SRC_DIR="${{ runner.temp }}/src"
+          BUILD_DIR="${{ runner.temp }}/build-gcc-${TARGET}"
+          STAGE_PREFIX="${{ runner.temp }}/stage-${TARGET}"
+          BUILD_TRIPLET="$(gcc -dumpmachine)"
+
+          rm -rf "$BUILD_DIR"
+          mkdir -p "$BUILD_DIR"
+          cd "$BUILD_DIR"
+
+          export CC="$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang"
+          export CXX="$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang++"
+          export AR="$NDK_BIN/llvm-ar"
+          export RANLIB="$NDK_BIN/llvm-ranlib"
+          export NM="$NDK_BIN/llvm-nm"
+          export STRIP="$NDK_BIN/llvm-strip"
+          export CC_FOR_BUILD="gcc"
+          export CXX_FOR_BUILD="g++"
+          export CFLAGS_FOR_BUILD="-O2"
+          export CXXFLAGS_FOR_BUILD="-O2"
+          export LDFLAGS_FOR_BUILD=""
+          export CFLAGS="-O2 -fPIE -fPIC -Wno-unused-command-line-argument"
+          export CXXFLAGS="-O2 -fPIE -fPIC -Wno-unused-command-line-argument"
+          export LDFLAGS="-pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+
+          EXTRA_GCC_FLAGS=""
+          if [ "$TARGET" = "riscv32-esp-elf" ]; then
+            EXTRA_GCC_FLAGS="--with-arch=rv32imc --with-abi=ilp32"
+          fi
+
+          "$SRC_DIR/gcc-${GCC_VERSION}/configure" \
+            --build="$BUILD_TRIPLET" \
+            --host=aarch64-linux-android \
+            --target="$GNU_TARGET" \
+            --prefix="$STAGE_PREFIX" \
+            --enable-languages=c,c++ \
+            --enable-host-pie \
+            --with-newlib \
+            --without-headers \
+            --without-isl \
+            --disable-nls \
+            --disable-werror \
+            --disable-shared \
+            --enable-static \
+            --disable-threads \
+            --disable-multilib \
+            --disable-plugin \
+            --disable-lto \
+            --disable-gcov \
+            --disable-libssp \
+            --disable-libquadmath \
+            --disable-libgomp \
+            --disable-libatomic \
+            --disable-libsanitizer \
+            --disable-libvtv \
+            --disable-libstdcxx \
+            --disable-decimal-float \
+            $EXTRA_GCC_FLAGS
+
+          make -j"$(nproc)" all-gcc CFLAGS_FOR_TARGET="-Os" CXXFLAGS_FOR_TARGET="-Os"
+          make install-gcc
+
+      - name: Package stripped lib*.so tools and verify Android ELF alignment
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          NORM_PREFIX="$(echo "$TARGET" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/_/g; s/^_+//; s/_+$//')"
+          STAGE_PREFIX="${{ runner.temp }}/stage-${TARGET}"
+          OUT_DIR="${{ runner.temp }}/out-${TARGET}/jniLibs/arm64-v8a"
+          BUNDLE_DIR="${{ runner.temp }}/bundles"
+
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR" "$BUNDLE_DIR"
+
+          CC1_PATH="$(find "$STAGE_PREFIX/libexec" -type f -name cc1 | head -n 1)"
+          CC1PLUS_PATH="$(find "$STAGE_PREFIX/libexec" -type f -name cc1plus | head -n 1)"
+          test -n "$CC1_PATH"
+          test -n "$CC1PLUS_PATH"
+
+          # Intentionally omit gcc/g++ drivers so ToolchainBinaryResolver selects SPLIT_CC1_AND_AS
+          cp "$STAGE_PREFIX/bin/${GNU_TARGET}-as"      "$OUT_DIR/lib${NORM_PREFIX}_as.so"
+          cp "$STAGE_PREFIX/bin/${GNU_TARGET}-ar"      "$OUT_DIR/lib${NORM_PREFIX}_ar.so"
+          cp "$STAGE_PREFIX/bin/${GNU_TARGET}-ld"      "$OUT_DIR/lib${NORM_PREFIX}_ld.so"
+          cp "$STAGE_PREFIX/bin/${GNU_TARGET}-objcopy" "$OUT_DIR/lib${NORM_PREFIX}_objcopy.so"
+          cp "$STAGE_PREFIX/bin/${GNU_TARGET}-size"    "$OUT_DIR/lib${NORM_PREFIX}_size.so"
+          cp "$CC1_PATH"                               "$OUT_DIR/lib${NORM_PREFIX}_cc1.so"
+          cp "$CC1PLUS_PATH"                           "$OUT_DIR/lib${NORM_PREFIX}_cc1plus.so"
+
+          chmod 755 "$OUT_DIR"/lib*.so
+          "$NDK_BIN/llvm-strip" --strip-all "$OUT_DIR"/lib*.so
+
+          echo "=== Verifying Android arm64-v8a ELF outputs ==="
+          for bin in "$OUT_DIR"/lib*.so; do
+            echo "--- $(basename "$bin") ---"
+            ls -lh "$bin"
+            file "$bin" | grep -q "ARM aarch64"
+            "$NDK_BIN/llvm-readelf" -d "$bin" | tee /tmp/readelf_d.txt | grep NEEDED || true
+            if grep -q "libc++_shared.so" /tmp/readelf_d.txt; then
+              echo "ERROR: $(basename "$bin") dynamically depends on libc++_shared.so"
+              exit 1
+            fi
+            "$NDK_BIN/llvm-readelf" -l "$bin" | grep -E "^\s*LOAD\s" | head -n 4
+          done
+
+          tar -cJf "$BUNDLE_DIR/protodeck-toolchain-${TARGET}-arm64-v8a.tar.xz" \
+            -C "${{ runner.temp }}/out-${TARGET}" jniLibs
+          ls -lh "$BUNDLE_DIR/protodeck-toolchain-${TARGET}-arm64-v8a.tar.xz"
+
+      - name: Extract target-only runtime sysroot (${{ matrix.target }})
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          DL_DIR="${{ runner.temp }}/toolchain-downloads"
+          STAGE_PREFIX="${{ runner.temp }}/stage-${TARGET}"
+          SYSROOT_STAGE="${{ runner.temp }}/sysroot-${TARGET}"
+          BUNDLE_DIR="${{ runner.temp }}/bundles"
+
+          rm -rf "$SYSROOT_STAGE"
+          mkdir -p "$SYSROOT_STAGE" "$BUNDLE_DIR"
+
+          if [ "$TARGET" = "arm-none-eabi" ]; then
+            ARM_TAR="$DL_DIR/arm-gnu-toolchain-${ARM_GNU_REL}-x86_64-arm-none-eabi.tar.xz"
+            if [ ! -s "$ARM_TAR" ]; then
+              curl -fL --retry 3 -o "$ARM_TAR" \
+                "https://developer.arm.com/-/media/Files/downloads/gnu/${ARM_GNU_REL}/binrel/arm-gnu-toolchain-${ARM_GNU_REL}-x86_64-arm-none-eabi.tar.xz"
+            fi
+            tar -xf "$ARM_TAR" -C "$SYSROOT_STAGE" --strip-components=1 \
+              --wildcards \
+              '*/arm-none-eabi/include/*' \
+              '*/arm-none-eabi/lib/*' \
+              '*/lib/gcc/arm-none-eabi/*'
+            if [ -d "$STAGE_PREFIX/lib/gcc/arm-none-eabi/${GCC_VERSION}/include" ]; then
+              mkdir -p "$SYSROOT_STAGE/lib/gcc/arm-none-eabi/${GCC_VERSION}"
+              cp -rL "$STAGE_PREFIX/lib/gcc/arm-none-eabi/${GCC_VERSION}/include" \
+                "$SYSROOT_STAGE/lib/gcc/arm-none-eabi/${GCC_VERSION}/include"
+            fi
+
+          elif [ "$TARGET" = "avr" ]; then
+            mkdir -p "$SYSROOT_STAGE/avr" "$SYSROOT_STAGE/lib/gcc"
+            if [ -d /usr/lib/avr/include ]; then
+              cp -rL /usr/lib/avr/include "$SYSROOT_STAGE/avr/include"
+            elif [ -d /usr/avr/include ]; then
+              cp -rL /usr/avr/include "$SYSROOT_STAGE/avr/include"
+            fi
+            if [ -d /usr/lib/avr/lib ]; then
+              cp -rL /usr/lib/avr/lib "$SYSROOT_STAGE/avr/lib"
+            elif [ -d /usr/avr/lib ]; then
+              cp -rL /usr/avr/lib "$SYSROOT_STAGE/avr/lib"
+            fi
+            if [ -d "$STAGE_PREFIX/avr/lib/ldscripts" ]; then
+              mkdir -p "$SYSROOT_STAGE/avr/lib"
+              cp -rL "$STAGE_PREFIX/avr/lib/ldscripts" "$SYSROOT_STAGE/avr/lib/ldscripts"
+            fi
+            if [ -d /usr/lib/gcc/avr ]; then
+              cp -rL /usr/lib/gcc/avr "$SYSROOT_STAGE/lib/gcc/avr"
+            fi
+            mkdir -p "$SYSROOT_STAGE/lib/gcc/avr/${GCC_VERSION}"
+            if [ -d "$STAGE_PREFIX/lib/gcc/avr/${GCC_VERSION}/include" ]; then
+              cp -rL "$STAGE_PREFIX/lib/gcc/avr/${GCC_VERSION}/include" \
+                "$SYSROOT_STAGE/lib/gcc/avr/${GCC_VERSION}/include"
+            fi
+            if [ -d "$STAGE_PREFIX/lib/gcc/avr/${GCC_VERSION}/device-specs" ]; then
+              cp -rL "$STAGE_PREFIX/lib/gcc/avr/${GCC_VERSION}/device-specs" \
+                "$SYSROOT_STAGE/lib/gcc/avr/${GCC_VERSION}/device-specs"
+            fi
+
+          elif [ "$TARGET" = "riscv32-esp-elf" ]; then
+            ESP_RISCV_TAR="$DL_DIR/riscv32-esp-elf-${ESP_TOOLCHAIN_VER}-x86_64-linux-gnu.tar.xz"
+            if [ ! -s "$ESP_RISCV_TAR" ]; then
+              curl -fL --retry 3 -o "$ESP_RISCV_TAR" \
+                "https://github.com/espressif/crosstool-NG/releases/download/${ESP_TOOLCHAIN_REL}/riscv32-esp-elf-${ESP_TOOLCHAIN_VER}-x86_64-linux-gnu.tar.xz"
+            fi
+            tar -xf "$ESP_RISCV_TAR" -C "$SYSROOT_STAGE" --strip-components=1 \
+              --wildcards \
+              '*/riscv32-esp-elf/include/*' \
+              '*/riscv32-esp-elf/lib/*' \
+              '*/lib/gcc/riscv32-esp-elf/*'
+
+          elif [[ "$TARGET" == xtensa-esp32* ]]; then
+            ESP_XTENSA_TAR="$DL_DIR/xtensa-esp-elf-${ESP_TOOLCHAIN_VER}-x86_64-linux-gnu.tar.xz"
+            if [ ! -s "$ESP_XTENSA_TAR" ]; then
+              curl -fL --retry 3 -o "$ESP_XTENSA_TAR" \
+                "https://github.com/espressif/crosstool-NG/releases/download/${ESP_TOOLCHAIN_REL}/xtensa-esp-elf-${ESP_TOOLCHAIN_VER}-x86_64-linux-gnu.tar.xz"
+            fi
+            case "$TARGET" in
+              xtensa-esp32-elf)   CHIP_DIR="esp32" ;;
+              xtensa-esp32s2-elf) CHIP_DIR="esp32s2" ;;
+              xtensa-esp32s3-elf) CHIP_DIR="esp32s3" ;;
+            esac
+            RAW_XTENSA="${{ runner.temp }}/raw-xtensa-${CHIP_DIR}"
+            rm -rf "$RAW_XTENSA"
+            mkdir -p "$RAW_XTENSA"
+            tar -xf "$ESP_XTENSA_TAR" -C "$RAW_XTENSA" --strip-components=1 \
+              --wildcards \
+              '*/xtensa-esp-elf/include/*' \
+              "*/xtensa-esp-elf/lib/${CHIP_DIR}/*" \
+              "*/lib/gcc/xtensa-esp-elf/*/${CHIP_DIR}/*" \
+              '*/lib/gcc/xtensa-esp-elf/*/include/*' \
+              '*/lib/gcc/xtensa-esp-elf/*/include-fixed/*'
+            mkdir -p "$SYSROOT_STAGE/${TARGET}" "$SYSROOT_STAGE/lib/gcc/${TARGET}"
+            cp -rL "$RAW_XTENSA/xtensa-esp-elf/include" "$SYSROOT_STAGE/${TARGET}/include"
+            mkdir -p "$SYSROOT_STAGE/${TARGET}/lib"
+            cp -rL "$RAW_XTENSA/xtensa-esp-elf/lib/${CHIP_DIR}/." "$SYSROOT_STAGE/${TARGET}/lib/"
+            for ver_dir in "$RAW_XTENSA"/lib/gcc/xtensa-esp-elf/*; do
+              [ -d "$ver_dir" ] || continue
+              ver_name="$(basename "$ver_dir")"
+              mkdir -p "$SYSROOT_STAGE/lib/gcc/${TARGET}/${ver_name}"
+              [ -d "$ver_dir/include" ] && cp -rL "$ver_dir/include" "$SYSROOT_STAGE/lib/gcc/${TARGET}/${ver_name}/include"
+              [ -d "$ver_dir/include-fixed" ] && cp -rL "$ver_dir/include-fixed" "$SYSROOT_STAGE/lib/gcc/${TARGET}/${ver_name}/include-fixed"
+              [ -d "$ver_dir/${CHIP_DIR}" ] && cp -rL "$ver_dir/${CHIP_DIR}/." "$SYSROOT_STAGE/lib/gcc/${TARGET}/${ver_name}/"
+            done
+          fi
+
+          find "$SYSROOT_STAGE" -type f \( -name "*.so" -o -name "*.so.*" -o -name "*.la" \) -delete
+
+          HEADER_COUNT="$(find "$SYSROOT_STAGE" -type f \( -name "*.h" -o -name "*.hpp" \) | wc -l)"
+          ARCHIVE_COUNT="$(find "$SYSROOT_STAGE" -type f -name "*.a" | wc -l)"
+          echo "Verified sysroot-${TARGET}: ${HEADER_COUNT} headers, ${ARCHIVE_COUNT} static archives."
+          test "$HEADER_COUNT" -gt 0
+          test "$ARCHIVE_COUNT" -gt 0
+
+          if [ "$TARGET" = "avr" ]; then
+            SPEC_COUNT="$(find "$SYSROOT_STAGE" -type f -name "specs-*" | wc -l)"
+            LDSCRIPT_COUNT="$(find "$SYSROOT_STAGE" -type f \( -name "*.xn" -o -name "*.x" \) | wc -l)"
+            echo "Verified AVR extras: ${SPEC_COUNT} device-specs, ${LDSCRIPT_COUNT} linker scripts."
+            test "$SPEC_COUNT" -gt 0
+            test "$LDSCRIPT_COUNT" -gt 0
+          fi
+
+          tar -cJf "$BUNDLE_DIR/protodeck-sysroot-${TARGET}.tar.xz" -C "$SYSROOT_STAGE" .
+          ls -lh "$BUNDLE_DIR/protodeck-sysroot-${TARGET}.tar.xz"
+
+      - name: Upload built bundles directly to GitHub Release (0 MB artifact quota)
+        if: inputs.publish_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="toolchain-arm64-${NDK_VERSION}"
+          for attempt in 1 2 3 4 5; do
+            if gh release upload "$TAG" "${{ runner.temp }}/bundles"/*.tar.xz --clobber; then
+              exit 0
+            fi
+            echo "Upload attempt ${attempt} failed — retrying in $((attempt * 5))s..."
+            sleep $((attempt * 5))
+          done
+          echo "ERROR: Failed to upload toolchain bundles to release '$TAG' after 5 attempts."
+          exit 1
+
+      - name: Upload built artifacts (only when publish_release is false)
+        if: ${{ !inputs.publish_release }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: protodeck-toolchain-${{ matrix.target }}-arm64-v8a
+          path: ${{ runner.temp }}/bundles/*.tar.xz
+          retention-days: 1
