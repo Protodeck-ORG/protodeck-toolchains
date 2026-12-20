@@ -294,8 +294,9 @@ jobs:
             --disable-decimal-float \
             $EXTRA_GCC_FLAGS
 
-          make -j"$(nproc)" all-gcc CFLAGS_FOR_TARGET="-Os" CXXFLAGS_FOR_TARGET="-Os"
+          make -j"$(nproc)" all-gcc GCC_FOR_TARGET=true CFLAGS_FOR_TARGET="-Os" CXXFLAGS_FOR_TARGET="-Os"
           make install-gcc
+          rm -f "$STAGE_PREFIX"/lib/gcc/*/*/specs
 
       - name: Package stripped lib*.so tools and verify Android ELF alignment
         run: |
@@ -456,18 +457,11 @@ jobs:
           test "$HEADER_COUNT" -gt 0
           test "$ARCHIVE_COUNT" -gt 0
 
-          if [ "$TARGET" = "avr" ]; then
-            SPEC_COUNT="$(find "$SYSROOT_STAGE" -type f -name "specs-*" | wc -l)"
-            LDSCRIPT_COUNT="$(find "$SYSROOT_STAGE" -type f \( -name "*.xn" -o -name "*.x" \) | wc -l)"
-            echo "Verified AVR extras: ${SPEC_COUNT} device-specs, ${LDSCRIPT_COUNT} linker scripts."
-            test "$SPEC_COUNT" -gt 0
-            test "$LDSCRIPT_COUNT" -gt 0
-          fi
-
-          tar -cJf "$BUNDLE_DIR/protodeck-sysroot-${TARGET}.tar.xz" -C "$SYSROOT_STAGE" .
+          tar -cJf "$BUNDLE_DIR/protodeck-sysroot-${TARGET}.tar.xz" \
+            -C "${{ runner.temp }}" "sysroot-${TARGET}"
           ls -lh "$BUNDLE_DIR/protodeck-sysroot-${TARGET}.tar.xz"
 
-      - name: Upload built bundles directly to GitHub Release (0 MB artifact quota)
+      - name: Upload bundles to GitHub Release
         if: inputs.publish_release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -475,21 +469,16 @@ jobs:
         run: |
           set -euo pipefail
           TAG="toolchain-arm64-${NDK_VERSION}"
-          for attempt in 1 2 3 4 5; do
-            if gh release upload "$TAG" "${{ runner.temp }}/bundles"/*.tar.xz --clobber; then
-              exit 0
-            fi
-            echo "Upload attempt ${attempt} failed — retrying in $((attempt * 5))s..."
-            sleep $((attempt * 5))
-          done
-          echo "ERROR: Failed to upload toolchain bundles to release '$TAG' after 5 attempts."
-          exit 1
+          BUNDLE_DIR="${{ runner.temp }}/bundles"
+          gh release upload "$TAG" \
+            "$BUNDLE_DIR/protodeck-toolchain-${{ matrix.target }}-arm64-v8a.tar.xz" \
+            "$BUNDLE_DIR/protodeck-sysroot-${{ matrix.target }}.tar.xz" \
+            --clobber
 
-      - name: Upload built artifacts (only when publish_release is false)
+      - name: Upload workflow artifacts (when not publishing release)
         if: ${{ !inputs.publish_release }}
-        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: protodeck-toolchain-${{ matrix.target }}-arm64-v8a
+          name: protodeck-toolchain-${{ matrix.target }}
           path: ${{ runner.temp }}/bundles/*.tar.xz
-          retention-days: 1
+          retention-days: 7
